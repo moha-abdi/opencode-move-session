@@ -1,32 +1,56 @@
 /**
- * Injects OPENCODE_SESSION_ID and OPENCODE_PROJECT_ID into every shell command
- * spawned by opencode (Bash tool, pty, etc.). This enables deterministic
- * identification of the current session from inside shell scripts and
- * slash-command bash invocations made via the LLM's Bash tool.
+ * V2 environment helper for shell commands.
  *
- * Note: opencode's own `!`...`` template expansion in slash command markdown
- * files does NOT pass through this hook (it uses Process.text directly), so
- * commands that need the session ID must run their bash through the LLM's
- * Bash tool, not via template substitution.
+ * V1 exposed a `shell.env` hook that received `{ sessionID, callID }`. V2
+ * removed that hook and narrowed `shell.create.before` to:
+ *
+ *   { command, cwd, timeout, shell, env }
+ *
+ * There is no session context in the hook anymore, so a plugin cannot inject
+ * OPENCODE_SESSION_ID itself. It does not need to: the V2 shell runtime sets
+ * OPENCODE_SESSION_ID (and AGENT / OPENCODE) natively for every command it
+ * spawns. This plugin only fills in the directory/worktree hints that are no
+ * longer provided natively, deriving them from the command's working
+ * directory.
+ *
+ * Note: `input.cwd` is the directory the command runs in. For the Bash tool
+ * that defaults to the session's directory, but an explicit `workdir` makes it
+ * something else. Treat these values as hints, not authoritative.
  */
-export const SessionEnvPlugin = async ({ project, directory, worktree }) => {
-  return {
-    "shell.env": async (input, output) => {
-      if (input.sessionID) {
-        output.env.OPENCODE_SESSION_ID = input.sessionID
-      }
-      if (input.callID) {
-        output.env.OPENCODE_CALL_ID = input.callID
-      }
-      if (project?.id) {
-        output.env.OPENCODE_PROJECT_ID = project.id
-      }
-      if (worktree) {
-        output.env.OPENCODE_WORKTREE = worktree
-      }
-      if (directory) {
-        output.env.OPENCODE_DIRECTORY = directory
-      }
-    },
+import { execFileSync } from "node:child_process"
+
+const worktreeCache = new Map()
+
+function worktreeFor(directory) {
+  if (worktreeCache.has(directory)) return worktreeCache.get(directory)
+
+  let worktree = directory
+  try {
+    const top = execFileSync("git", ["-C", directory, "rev-parse", "--show-toplevel"], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+      timeout: 2000,
+    }).trim()
+    if (top) worktree = top
+  } catch {
+    // Not a git repository (or git is unavailable): keep the directory.
   }
+
+  worktreeCache.set(directory, worktree)
+  return worktree
+}
+
+export default {
+  id: "opencode-move-session.env",
+
+  async setup(ctx) {
+    await ctx.shell.hook("create.before", (input) => {
+      if (input.env.OPENCODE_DIRECTORY === undefined) {
+        input.env.OPENCODE_DIRECTORY = input.cwd
+      }
+      if (input.env.OPENCODE_WORKTREE === undefined) {
+        input.env.OPENCODE_WORKTREE = worktreeFor(input.cwd)
+      }
+    })
+  },
 }
